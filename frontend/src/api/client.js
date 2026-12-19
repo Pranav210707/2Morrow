@@ -126,6 +126,7 @@ export const httpClient = {
       method: "PATCH",
       body: JSON.stringify({
         shelterId: payload?.shelterId,
+        volunteerName: payload?.volunteerName ?? payload?.claimedBy,
       }),
     });
   },

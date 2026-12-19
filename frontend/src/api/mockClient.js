@@ -369,6 +369,11 @@ export const mockClient = {
       "shelterId",
       MAX_SHORT_TEXT_LENGTH
     );
+    const volunteerName = validateRequiredString(
+      payload?.volunteerName ?? payload?.claimedBy,
+      "volunteerName",
+      MAX_SHORT_TEXT_LENGTH
+    );
 
     const db = readDb();
     const pickupIndex = db.pickups.findIndex((p) => p.pickupId === cleanId);
@@ -390,7 +395,7 @@ export const mockClient = {
     }
 
     const existingPickup = db.pickups[pickupIndex];
-    // Mirrors DynamoDB ConditionExpression: #s = :claimed
+    // Mirrors DynamoDB ConditionExpression: #s = :claimed AND claimedBy = :v
     if (existingPickup.status !== "CLAIMED") {
       const message =
         existingPickup.status === "DELIVERED"
@@ -404,7 +409,32 @@ export const mockClient = {
       });
     }
 
+    if (existingPickup.claimedBy !== volunteerName) {
+      const message = `Only ${
+        existingPickup.claimedBy || "the claiming volunteer"
+      } can deliver this pickup.`;
+      throw new ApiError(message, 409, {
+        error: "Conflict",
+        message,
+        currentStatus: existingPickup.status,
+        claimedBy: existingPickup.claimedBy ?? null,
+      });
+    }
+
     const existingShelter = db.shelters[shelterIndex];
+    const curBlankets = existingShelter.neededBlankets ?? 0;
+    const curJackets = existingShelter.neededJackets ?? 0;
+    if (curBlankets <= 0 && curJackets <= 0) {
+      const message = `${
+        existingShelter.shelterName || "This shelter"
+      } is already fulfilled. Please choose another shelter.`;
+      throw new ApiError(message, 409, {
+        error: "Conflict",
+        message,
+        shelterId: existingShelter.shelterId,
+      });
+    }
+
     const now = new Date().toISOString();
 
     const updatedPickup = {

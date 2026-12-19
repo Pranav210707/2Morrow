@@ -150,11 +150,14 @@ function createInMemoryDocClient({ pickups = [], shelters = [] } = {}) {
 
         const pickupOk =
           Boolean(pickup) &&
-          pickup.status === pickupTx.Update.ExpressionAttributeValues[":claimed"];
+          pickup.status === pickupTx.Update.ExpressionAttributeValues[":claimed"] &&
+          pickup.claimedBy === pickupTx.Update.ExpressionAttributeValues[":v"];
+        const zero = shelterTx.Update.ExpressionAttributeValues[":zero"] ?? 0;
         const shelterOk =
           Boolean(shelter) &&
           shelter.neededBlankets === shelterTx.Update.ExpressionAttributeValues[":curB"] &&
-          shelter.neededJackets === shelterTx.Update.ExpressionAttributeValues[":curJ"];
+          shelter.neededJackets === shelterTx.Update.ExpressionAttributeValues[":curJ"] &&
+          (shelter.neededBlankets > zero || shelter.neededJackets > zero);
 
         if (!pickupOk || !shelterOk) {
           const err = new Error("Transaction cancelled");
@@ -352,11 +355,20 @@ describe("Blanket & Winter Drive Tracker Backend", () => {
     });
     const handler = createHandler(docClient);
 
+    // Guard: missing volunteerName -> 400
+    const missingVolunteer = await handler({
+      routeKey: "PATCH /pickups/{id}/deliver",
+      pathParameters: { id: "p-claimed" },
+      body: JSON.stringify({ shelterId: "s1" }),
+    });
+    assert.equal(missingVolunteer.statusCode, 400);
+    assertCorsHeaders(missingVolunteer.headers);
+
     // Guard: OPEN pickup cannot be delivered -> 409
     const openAttempt = await handler({
       routeKey: "PATCH /pickups/{id}/deliver",
       pathParameters: { id: "p-open" },
-      body: JSON.stringify({ shelterId: "s1" }),
+      body: JSON.stringify({ shelterId: "s1", volunteerName: "Alex" }),
     });
     assert.equal(openAttempt.statusCode, 409);
     assertCorsHeaders(openAttempt.headers);
@@ -365,7 +377,7 @@ describe("Blanket & Winter Drive Tracker Backend", () => {
     const deliverRes = await handler({
       routeKey: "PATCH /pickups/{id}/deliver",
       pathParameters: { id: "p-claimed" },
-      body: JSON.stringify({ shelterId: "s1" }),
+      body: JSON.stringify({ shelterId: "s1", volunteerName: "Alex" }),
     });
     assert.equal(deliverRes.statusCode, 200);
     assertCorsHeaders(deliverRes.headers);
@@ -377,13 +389,20 @@ describe("Blanket & Winter Drive Tracker Backend", () => {
     assert.equal(deliveredBody.shelter.neededJackets, 4);
 
     const txCmd = docClient.sentCommands.find((c) => c instanceof TransactWriteCommand);
-    assert.equal(txCmd.input.TransactItems[0].Update.ConditionExpression, "#s = :claimed");
+    assert.equal(
+      txCmd.input.TransactItems[0].Update.ConditionExpression,
+      "#s = :claimed AND claimedBy = :v",
+    );
+    assert.equal(
+      txCmd.input.TransactItems[1].Update.ConditionExpression,
+      "attribute_exists(shelterId) AND neededBlankets = :curB AND neededJackets = :curJ AND (neededBlankets > :zero OR neededJackets > :zero)",
+    );
 
     // Re-delivering already DELIVERED pickup -> 409
     const doubleDeliver = await handler({
       routeKey: "PATCH /pickups/{id}/deliver",
       pathParameters: { id: "p-claimed" },
-      body: JSON.stringify({ shelterId: "s1" }),
+      body: JSON.stringify({ shelterId: "s1", volunteerName: "Alex" }),
     });
     assert.equal(doubleDeliver.statusCode, 409);
 
@@ -399,9 +418,87 @@ describe("Blanket & Winter Drive Tracker Backend", () => {
     const missingShelter = await handler({
       routeKey: "PATCH /pickups/{id}/deliver",
       pathParameters: { id: "p-claimed-2" },
-      body: JSON.stringify({ shelterId: "missing-shelter" }),
+      body: JSON.stringify({ shelterId: "missing-shelter", volunteerName: "Sam" }),
     });
     assert.equal(missingShelter.statusCode, 404);
+  });
+
+  test("PATCH /pickups/{id}/deliver returns 409 when another volunteer tries to deliver", async () => {
+    const docClient = createInMemoryDocClient({
+      pickups: [
+        { pickupId: "p1", location: "Library", blankets: 5, jackets: 2, status: "CLAIMED", claimedBy: "Alex" },
+      ],
+      shelters: [
+        { shelterId: "s1", shelterName: "Warm Haven", address: "100 Main", neededBlankets: 10, neededJackets: 4, urgency: "HIGH" },
+      ],
+    });
+    const handler = createHandler(docClient);
+
+    const res = await handler({
+      routeKey: "PATCH /pickups/{id}/deliver",
+      pathParameters: { id: "p1" },
+      body: JSON.stringify({ shelterId: "s1", volunteerName: "Jordan" }),
+    });
+    assert.equal(res.statusCode, 409);
+    assertCorsHeaders(res.headers);
+    const body = JSON.parse(res.body);
+    assert.equal(body.error, "Conflict");
+    assert.equal(body.message, "Only Alex can deliver this pickup.");
+    assert.equal(body.claimedBy, "Alex");
+    assert.equal(docClient.pickupStore.get("p1").status, "CLAIMED");
+    assert.equal(docClient.shelterStore.get("s1").neededBlankets, 10);
+  });
+
+  test("PATCH /pickups/{id}/deliver returns 409 when delivering to an already-fulfilled shelter", async () => {
+    const docClient = createInMemoryDocClient({
+      pickups: [
+        { pickupId: "p1", location: "Station", blankets: 5, jackets: 2, status: "CLAIMED", claimedBy: "Alex" },
+      ],
+      shelters: [
+        { shelterId: "s-full", shelterName: "Pinecrest Hall", address: "105 Pine", neededBlankets: 0, neededJackets: 0, urgency: "LOW" },
+        { shelterId: "s-almost", shelterName: "Cedar Shelter", address: "200 Cedar", neededBlankets: 2, neededJackets: 0, urgency: "MEDIUM" },
+      ],
+    });
+    const handler = createHandler(docClient);
+
+    // Direct attempt on already-fulfilled shelter
+    const directRes = await handler({
+      routeKey: "PATCH /pickups/{id}/deliver",
+      pathParameters: { id: "p1" },
+      body: JSON.stringify({ shelterId: "s-full", volunteerName: "Alex" }),
+    });
+    assert.equal(directRes.statusCode, 409);
+    assertCorsHeaders(directRes.headers);
+    const directBody = JSON.parse(directRes.body);
+    assert.equal(directBody.error, "Conflict");
+    assert.equal(
+      directBody.message,
+      "Pinecrest Hall is already fulfilled. Please choose another shelter.",
+    );
+    assert.equal(docClient.pickupStore.get("p1").status, "CLAIMED");
+
+    // Concurrent fulfillment mid-transaction -> retry detects 0/0 and returns 409
+    const originalSend = docClient.send.bind(docClient);
+    let raced = false;
+    docClient.send = async (command) => {
+      if (command instanceof TransactWriteCommand && !raced) {
+        raced = true;
+        const current = docClient.shelterStore.get("s-almost");
+        docClient.shelterStore.set("s-almost", { ...current, neededBlankets: 0, neededJackets: 0 });
+      }
+      return originalSend(command);
+    };
+
+    const raceRes = await handler({
+      routeKey: "PATCH /pickups/{id}/deliver",
+      pathParameters: { id: "p1" },
+      body: JSON.stringify({ shelterId: "s-almost", volunteerName: "Alex" }),
+    });
+    assert.equal(raceRes.statusCode, 409);
+    assert.equal(
+      JSON.parse(raceRes.body).message,
+      "Cedar Shelter is already fulfilled. Please choose another shelter.",
+    );
   });
 
   test("PATCH /pickups/{id}/deliver retries on concurrent shelter modification", async () => {
@@ -430,7 +527,7 @@ describe("Blanket & Winter Drive Tracker Backend", () => {
     const res = await handler({
       routeKey: "PATCH /pickups/{id}/deliver",
       pathParameters: { id: "p1" },
-      body: JSON.stringify({ shelterId: "s1" }),
+      body: JSON.stringify({ shelterId: "s1", volunteerName: "Mia" }),
     });
 
     assert.equal(res.statusCode, 200);

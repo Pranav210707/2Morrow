@@ -266,6 +266,13 @@ export function createHandler(docClient) {
     const shelterId = validateRequiredString(body.shelterId, "shelterId", MAX_TEXT_LENGTH);
     if (shelterId.error) return badRequest(shelterId.error);
 
+    const volunteerName = validateRequiredString(
+      body.volunteerName,
+      "volunteerName",
+      MAX_TEXT_LENGTH,
+    );
+    if (volunteerName.error) return badRequest(volunteerName.error);
+
     for (let attempt = 0; attempt < MAX_DELIVER_RETRIES; attempt += 1) {
       const [pickupRes, shelterRes] = await Promise.all([
         docClient.send(new GetCommand({ TableName: pickupsTable, Key: { pickupId: idCheck.value } })),
@@ -293,8 +300,22 @@ export function createHandler(docClient) {
         });
       }
 
+      if (pickup.claimedBy !== volunteerName.value) {
+        return conflict(`Only ${pickup.claimedBy || "the claiming volunteer"} can deliver this pickup.`, {
+          currentStatus: pickup.status,
+          claimedBy: pickup.claimedBy ?? null,
+        });
+      }
+
       const curBlankets = shelter.neededBlankets ?? 0;
       const curJackets = shelter.neededJackets ?? 0;
+      if (curBlankets <= 0 && curJackets <= 0) {
+        return conflict(
+          `${shelter.shelterName || "This shelter"} is already fulfilled. Please choose another shelter.`,
+          { shelterId: shelter.shelterId },
+        );
+      }
+
       const newBlankets = Math.max(0, curBlankets - (pickup.blankets ?? 0));
       const newJackets = Math.max(0, curJackets - (pickup.jackets ?? 0));
       const now = new Date().toISOString();
@@ -307,12 +328,13 @@ export function createHandler(docClient) {
                 Update: {
                   TableName: pickupsTable,
                   Key: { pickupId: idCheck.value },
-                  ConditionExpression: "#s = :claimed",
+                  ConditionExpression: "#s = :claimed AND claimedBy = :v",
                   UpdateExpression:
                     "SET #s = :delivered, deliveredTo = :shelterId, deliveredAt = :now",
                   ExpressionAttributeNames: { "#s": "status" },
                   ExpressionAttributeValues: {
                     ":claimed": "CLAIMED",
+                    ":v": volunteerName.value,
                     ":delivered": "DELIVERED",
                     ":shelterId": shelterId.value,
                     ":now": now,
@@ -324,12 +346,13 @@ export function createHandler(docClient) {
                   TableName: sheltersTable,
                   Key: { shelterId: shelterId.value },
                   ConditionExpression:
-                    "attribute_exists(shelterId) AND neededBlankets = :curB AND neededJackets = :curJ",
+                    "attribute_exists(shelterId) AND neededBlankets = :curB AND neededJackets = :curJ AND (neededBlankets > :zero OR neededJackets > :zero)",
                   UpdateExpression:
                     "SET neededBlankets = :newB, neededJackets = :newJ, updatedAt = :now",
                   ExpressionAttributeValues: {
                     ":curB": curBlankets,
                     ":curJ": curJackets,
+                    ":zero": 0,
                     ":newB": newBlankets,
                     ":newJ": newJackets,
                     ":now": now,
@@ -359,7 +382,7 @@ export function createHandler(docClient) {
           throw err;
         }
 
-        // Cancellation reason 0 is the pickup condition (#s = :claimed); fail fast if it changed.
+        // Cancellation reason 0 is the pickup condition (#s = :claimed AND claimedBy = :v).
         const pickupReason = err?.CancellationReasons?.[0]?.Code;
         if (pickupReason === "ConditionalCheckFailed") {
           const latestPickup = await docClient.send(
@@ -367,6 +390,18 @@ export function createHandler(docClient) {
           );
           if (!latestPickup?.Item) {
             return notFound("Pickup not found.");
+          }
+          if (
+            latestPickup.Item.status === "CLAIMED" &&
+            latestPickup.Item.claimedBy !== volunteerName.value
+          ) {
+            return conflict(
+              `Only ${latestPickup.Item.claimedBy || "the claiming volunteer"} can deliver this pickup.`,
+              {
+                currentStatus: latestPickup.Item.status,
+                claimedBy: latestPickup.Item.claimedBy ?? null,
+              },
+            );
           }
           return conflict("Pickup status changed before delivery could complete.", {
             currentStatus: latestPickup.Item.status,

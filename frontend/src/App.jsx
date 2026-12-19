@@ -381,11 +381,31 @@ export default function App() {
   };
 
   const handleDeliverPickup = async (pickup) => {
+    const cleanVolunteer = volunteerName.trim();
+    if (!cleanVolunteer) {
+      setVolunteerPromptError(
+        "Enter your Volunteer Name above before delivering a pickup."
+      );
+      volunteerInputRef.current?.focus();
+      return;
+    }
+
     const shelterId = selectedShelters[pickup.pickupId] || "";
     if (!shelterId) {
       setPickupActionErrors((prev) => ({
         ...prev,
         [pickup.pickupId]: "Select a destination shelter before marking delivered.",
+      }));
+      return;
+    }
+
+    const targetShelter = shelterById.get(shelterId);
+    if (targetShelter && isShelterFulfilled(targetShelter)) {
+      setPickupActionErrors((prev) => ({
+        ...prev,
+        [pickup.pickupId]: `${
+          targetShelter.shelterName || "This shelter"
+        } is already fulfilled. Please choose another shelter.`,
       }));
       return;
     }
@@ -396,13 +416,15 @@ export default function App() {
     setPickupActionErrors((prev) => ({ ...prev, [pickup.pickupId]: "" }));
 
     try {
-      await apiClient.deliverPickup(pickup.pickupId, { shelterId });
+      await apiClient.deliverPickup(pickup.pickupId, {
+        shelterId,
+        volunteerName: cleanVolunteer,
+      });
       setSelectedShelters((prev) => {
         const next = { ...prev };
         delete next[pickup.pickupId];
         return next;
       });
-      const targetShelter = shelterById.get(shelterId);
       await loadDashboard({ quiet: true });
       setSuccessToast(
         `Delivered ${pickup.blankets} blankets${
@@ -418,14 +440,16 @@ export default function App() {
           err?.body?.claimedBy || err?.body?.pickup?.claimedBy || "";
         const currentStatus =
           err?.body?.currentStatus || err?.body?.pickup?.status || "";
+        const serverMessage = err?.body?.message || err?.message || "";
         await loadDashboard({ quiet: true, preserveAlerts: true });
 
         setConflictAlert({
           isSelf: false,
           message:
-            currentStatus === "DELIVERED"
+            serverMessage ||
+            (currentStatus === "DELIVERED"
               ? "Too late! This pickup was already marked delivered."
-              : "Too late! Pickup status changed before delivery could complete.",
+              : "Too late! Pickup status changed before delivery could complete."),
           claimedBy: conflictClaimedBy || undefined,
           location: pickup.location,
         });
@@ -955,85 +979,111 @@ export default function App() {
                               </div>
                             ) : null}
 
-                            {pickup.status === "CLAIMED" ? (
-                              <div className="space-y-2.5">
-                                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                                  <span className="inline-flex items-center gap-1.5 font-medium text-amber-800">
-                                    <User className="h-3.5 w-3.5 text-amber-600" />
-                                    Claimed by{" "}
-                                    <strong className="font-semibold">
-                                      {pickup.claimedBy || "Volunteer"}
-                                    </strong>
-                                  </span>
-                                  {pickup.claimedAt ? (
-                                    <span className="text-slate-400">
-                                      {formatRelativeTime(pickup.claimedAt)}
-                                    </span>
-                                  ) : null}
-                                </div>
+                            {pickup.status === "CLAIMED" ? (() => {
+                              const currentVolunteer = volunteerName.trim();
+                              const isClaimOwner =
+                                Boolean(currentVolunteer) &&
+                                pickup.claimedBy === currentVolunteer;
 
-                                <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-                                  <select
-                                    aria-label={`Select shelter for ${pickup.location}`}
-                                    value={
-                                      selectedShelters[pickup.pickupId] || ""
-                                    }
-                                    onChange={(e) => {
-                                      const val = e.target.value;
-                                      setSelectedShelters((prev) => ({
-                                        ...prev,
-                                        [pickup.pickupId]: val,
-                                      }));
-                                      if (cardError) {
-                                        setPickupActionErrors((prev) => ({
-                                          ...prev,
-                                          [pickup.pickupId]: "",
-                                        }));
-                                      }
-                                    }}
-                                    className="min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/20"
-                                  >
-                                    <option value="">
-                                      Select destination shelter...
-                                    </option>
-                                    {sortedShelters.map((shelter) => (
-                                      <option
-                                        key={shelter.shelterId}
-                                        value={shelter.shelterId}
+                              return (
+                                <div className="space-y-2.5">
+                                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                                    <span className="inline-flex items-center gap-1.5 font-medium text-amber-800">
+                                      <User className="h-3.5 w-3.5 text-amber-600" />
+                                      Claimed by{" "}
+                                      <strong className="font-semibold">
+                                        {pickup.claimedBy || "Volunteer"}
+                                      </strong>
+                                    </span>
+                                    {pickup.claimedAt ? (
+                                      <span className="text-slate-400">
+                                        {formatRelativeTime(pickup.claimedAt)}
+                                      </span>
+                                    ) : null}
+                                  </div>
+
+                                  {isClaimOwner ? (
+                                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                                      <select
+                                        aria-label={`Select shelter for ${pickup.location}`}
+                                        value={
+                                          selectedShelters[pickup.pickupId] ||
+                                          ""
+                                        }
+                                        onChange={(e) => {
+                                          const val = e.target.value;
+                                          setSelectedShelters((prev) => ({
+                                            ...prev,
+                                            [pickup.pickupId]: val,
+                                          }));
+                                          if (cardError) {
+                                            setPickupActionErrors((prev) => ({
+                                              ...prev,
+                                              [pickup.pickupId]: "",
+                                            }));
+                                          }
+                                        }}
+                                        className="min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/20"
                                       >
-                                        {shelter.shelterName} [{shelter.urgency}
-                                        ] —{" "}
-                                        {isShelterFulfilled(shelter)
-                                          ? "Fulfilled (0 needed)"
-                                          : `${shelter.neededBlankets} blankets${
-                                              shelter.neededJackets > 0
-                                                ? `, ${shelter.neededJackets} jackets`
-                                                : ""
-                                            } needed`}
-                                      </option>
-                                    ))}
-                                  </select>
+                                        <option value="">
+                                          Select destination shelter...
+                                        </option>
+                                        {sortedShelters.map((shelter) => {
+                                          const fulfilled =
+                                            isShelterFulfilled(shelter);
+                                          return (
+                                            <option
+                                              key={shelter.shelterId}
+                                              value={shelter.shelterId}
+                                              disabled={fulfilled}
+                                            >
+                                              {shelter.shelterName} [
+                                              {shelter.urgency}] —{" "}
+                                              {fulfilled
+                                                ? "Fulfilled"
+                                                : `${shelter.neededBlankets} blankets${
+                                                    shelter.neededJackets > 0
+                                                      ? `, ${shelter.neededJackets} jackets`
+                                                      : ""
+                                                  } needed`}
+                                            </option>
+                                          );
+                                        })}
+                                      </select>
 
-                                  <button
-                                    type="button"
-                                    onClick={() => handleDeliverPickup(pickup)}
-                                    disabled={isDelivering}
-                                    className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white shadow-2xs transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-60"
-                                  >
-                                    {isDelivering ? (
-                                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                    ) : (
-                                      <Truck className="h-3.5 w-3.5" />
-                                    )}
-                                    <span>
-                                      {isDelivering
-                                        ? "Delivering..."
-                                        : "Mark Delivered"}
-                                    </span>
-                                  </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleDeliverPickup(pickup)
+                                        }
+                                        disabled={isDelivering}
+                                        className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white shadow-2xs transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-60"
+                                      >
+                                        {isDelivering ? (
+                                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                        ) : (
+                                          <Truck className="h-3.5 w-3.5" />
+                                        )}
+                                        <span>
+                                          {isDelivering
+                                            ? "Delivering..."
+                                            : "Mark Delivered"}
+                                        </span>
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+                                      Only{" "}
+                                      <strong className="font-semibold text-slate-800">
+                                        {pickup.claimedBy ||
+                                          "the claiming volunteer"}
+                                      </strong>{" "}
+                                      can mark this pickup delivered.
+                                    </div>
+                                  )}
                                 </div>
-                              </div>
-                            ) : null}
+                              );
+                            })() : null}
 
                             {pickup.status === "DELIVERED" ? (
                               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
